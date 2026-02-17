@@ -44,7 +44,7 @@ Pack/publish as a normal n8n community node package (`n8n-nodes-unified-ai`).
 
 ## Credentials
 
-Create `AI Orchestrator API` credential and provide any subset of:
+Create `Unified AI API` credential and provide any subset of:
 
 - `OpenAI API Key`
 - `Anthropic API Key`
