@@ -41,6 +41,7 @@ export interface RoutingPolicy {
 	minQualityTier?: QualityTier;
 	providerPreference: ProviderFamily | 'auto';
 	fallbackModelTier: 'stronger' | 'strongest';
+	allowedModelIds?: string[];
 }
 
 export interface ProviderAuth {

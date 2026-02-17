@@ -37,6 +37,14 @@ function buildMessages(systemPrompt: string, prompt: string, conversation?: Chat
 	return messages;
 }
 
+function getMaxTokenField(model: string, maxOutputTokens: number): IDataObject {
+	// Newer OpenAI families (e.g. gpt-5) use max_completion_tokens.
+	if (model.toLowerCase().startsWith('gpt-5')) {
+		return { max_completion_tokens: maxOutputTokens };
+	}
+	return { max_tokens: maxOutputTokens };
+}
+
 export class OpenAiAdapter implements ProviderAdapter {
 	readonly family = 'openai' as const;
 
@@ -59,8 +67,7 @@ export class OpenAiAdapter implements ProviderAdapter {
 				messages: buildMessages(input.systemPrompt, input.prompt, input.conversation),
 				temperature: input.temperature,
 				top_p: input.topP,
-				max_tokens: input.maxOutputTokens,
-				metadata: { traceId: input.traceId },
+				...getMaxTokenField(input.model, input.maxOutputTokens),
 			} as IDataObject,
 			{ Authorization: `Bearer ${this.apiKey}` },
 		);
@@ -101,7 +108,7 @@ export class OpenAiAdapter implements ProviderAdapter {
 				messages: buildMessages(input.systemPrompt, input.prompt, input.conversation),
 				temperature: input.temperature,
 				top_p: input.topP,
-				max_tokens: input.maxOutputTokens,
+				...getMaxTokenField(input.model, input.maxOutputTokens),
 				response_format: {
 					type: 'json_schema',
 					json_schema: {
@@ -110,7 +117,6 @@ export class OpenAiAdapter implements ProviderAdapter {
 						strict: true,
 					},
 				},
-				metadata: { traceId: input.traceId },
 			} as IDataObject,
 			{ Authorization: `Bearer ${this.apiKey}` },
 		);

@@ -8,6 +8,7 @@ import type {
 import { createCacheStore } from '../../lib/cache';
 import { repairJsonWithModel, parseAndValidateJson } from '../../lib/jsonReliability';
 import { emitLog, type LogConfig } from '../../lib/observability';
+import { MODEL_CATALOG } from '../../lib/providerCatalog';
 import { createProviderAdapters } from '../../lib/providers/factory';
 import { selectRoute } from '../../lib/router';
 import type {
@@ -26,6 +27,24 @@ import type {
 import { buildTraceId, coerceJsonObject, hashObject, isLikelyPii, nowIso, toErrorMessage } from '../../lib/utils';
 
 const cacheStorePool = new Map<string, Promise<CacheStore>>();
+const DEFAULT_BINARY_MAX_KB = 512;
+const DEFAULT_BINARY_TEXT_CHARS = 16_000;
+const DEFAULT_BINARY_BASE64_CHARS = 12_000;
+const MODEL_RANGE_OPTIONS = MODEL_CATALOG.map((entry) => ({
+	name: `${entry.provider.toUpperCase()} - ${entry.model}`,
+	value: `${entry.provider}:${entry.model}`,
+}));
+
+type TaskInputSource = 'json' | 'binary' | 'jsonAndBinary';
+type BinaryParseStrategy = 'auto' | 'text' | 'base64' | 'metadataOnly';
+
+interface PreparedBinaryInput {
+	metadata: IDataObject;
+	contentMode: 'text' | 'base64' | 'none';
+	content?: string;
+	truncated: boolean;
+	contentDigest?: string;
+}
 
 function combineUsage(results: ProviderResult[]): UsageNormalized {
 	return results.reduce<UsageNormalized>(
@@ -39,13 +58,29 @@ function combineUsage(results: ProviderResult[]): UsageNormalized {
 	);
 }
 
-function buildTaskPrompt(taskType: TaskType, instructions: string, context: IDataObject, data: IDataObject, schema?: IDataObject): string {
+function buildTaskPrompt(
+	taskType: TaskType,
+	instructions: string,
+	context: IDataObject,
+	data: IDataObject,
+	schema?: IDataObject,
+	binaryInput?: PreparedBinaryInput,
+): string {
 	const sections = [
 		`Task Type: ${taskType}`,
 		`Instructions:\n${instructions}`,
 		`Context JSON:\n${JSON.stringify(context)}`,
 		`Data JSON:\n${JSON.stringify(data)}`,
 	];
+
+	if (binaryInput) {
+		sections.push(`Binary Metadata:\n${JSON.stringify(binaryInput.metadata)}`);
+		if (binaryInput.content && binaryInput.contentMode === 'text') {
+			sections.push(`Binary Text Extract:\n${binaryInput.content}`);
+		} else if (binaryInput.content && binaryInput.contentMode === 'base64') {
+			sections.push(`Binary Base64 Extract:\n${binaryInput.content}`);
+		}
+	}
 
 	if (schema && Object.keys(schema).length > 0) {
 		sections.push(`Output JSON Schema:\n${JSON.stringify(schema)}`);
@@ -82,6 +117,134 @@ async function resolveCacheStore(cacheOptions: {
 		cacheStorePool.set(key, createCacheStore(cacheOptions));
 	}
 	return cacheStorePool.get(key)!;
+}
+
+function normalizeNumber(value: unknown, fallback: number): number {
+	const parsed = Number(value);
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function inferProviderFromModelName(
+	modelName: string,
+	providerPreference: RoutingPolicy['providerPreference'],
+): ProviderFamily {
+	const normalized = modelName.toLowerCase();
+	if (normalized.startsWith('gemini')) return 'gemini';
+	if (normalized.startsWith('claude')) return 'anthropic';
+	if (normalized.startsWith('gpt') || normalized.startsWith('o1') || normalized.startsWith('o3') || normalized.startsWith('o4')) {
+		return 'openai';
+	}
+	if (providerPreference !== 'auto') {
+		return providerPreference;
+	}
+	return 'openai';
+}
+
+function isTextLikeBinary(mimeType: string, fileName: string): boolean {
+	const knownTextMimes = new Set([
+		'application/json',
+		'application/xml',
+		'application/x-yaml',
+		'application/yaml',
+		'application/csv',
+		'text/csv',
+		'application/javascript',
+	]);
+
+	if (mimeType.startsWith('text/')) {
+		return true;
+	}
+	if (knownTextMimes.has(mimeType)) {
+		return true;
+	}
+	return /\.(txt|md|csv|json|xml|yaml|yml|log|tsv)$/i.test(fileName);
+}
+
+function trimToLength(value: string, maxChars: number): { value: string; truncated: boolean } {
+	if (value.length <= maxChars) {
+		return { value, truncated: false };
+	}
+	return { value: value.slice(0, maxChars), truncated: true };
+}
+
+async function prepareBinaryInput(
+	context: IExecuteFunctions,
+	itemIndex: number,
+	item: INodeExecutionData,
+	options: {
+		binaryProperty: string;
+		parseStrategy: BinaryParseStrategy;
+		maxBinaryKb: number;
+		maxBinaryTextChars: number;
+		maxBinaryBase64Chars: number;
+	},
+): Promise<PreparedBinaryInput> {
+	const binaryEntry = item.binary?.[options.binaryProperty];
+	if (!binaryEntry) {
+		throw new Error(
+			`Binary property "${options.binaryProperty}" not found. Add a file to item.binary.${options.binaryProperty} or change Binary Property.`,
+		);
+	}
+
+	const fullBuffer = await context.helpers.getBinaryDataBuffer(itemIndex, options.binaryProperty);
+	const maxBytes = Math.max(1, Math.floor(options.maxBinaryKb * 1024));
+	const clippedBuffer = fullBuffer.length > maxBytes ? fullBuffer.subarray(0, maxBytes) : fullBuffer;
+	const wasByteTruncated = fullBuffer.length > clippedBuffer.length;
+
+	const mimeType = String(binaryEntry.mimeType || 'application/octet-stream');
+	const fileName = String(binaryEntry.fileName || '');
+	const textLike = isTextLikeBinary(mimeType, fileName);
+	const forcedText = options.parseStrategy === 'text';
+	const forcedBase64 = options.parseStrategy === 'base64';
+	const metadataOnly = options.parseStrategy === 'metadataOnly';
+
+	const metadata: IDataObject = {
+		property: options.binaryProperty,
+		fileName,
+		fileExtension: String(binaryEntry.fileExtension || ''),
+		mimeType,
+		fileSizeBytes: normalizeNumber(binaryEntry.fileSize, fullBuffer.length),
+		processedBytes: clippedBuffer.length,
+		textLike,
+	};
+
+	if (metadataOnly) {
+		return {
+			metadata,
+			contentMode: 'none',
+			truncated: wasByteTruncated,
+		};
+	}
+
+	if (forcedText || (options.parseStrategy === 'auto' && textLike)) {
+		const decoded = clippedBuffer.toString('utf8').replace(/\u0000/g, '');
+		const trimmed = trimToLength(decoded, Math.max(256, Math.floor(options.maxBinaryTextChars)));
+		return {
+			metadata,
+			contentMode: 'text',
+			content: trimmed.value,
+			truncated: wasByteTruncated || trimmed.truncated,
+			contentDigest: hashObject([trimmed.value]),
+		};
+	}
+
+	if (forcedBase64 || options.parseStrategy === 'auto') {
+		const encoded = clippedBuffer.toString('base64');
+		const trimmed = trimToLength(encoded, Math.max(256, Math.floor(options.maxBinaryBase64Chars)));
+		return {
+			metadata,
+			contentMode: 'base64',
+			content: trimmed.value,
+			truncated: wasByteTruncated || trimmed.truncated,
+			contentDigest: hashObject([trimmed.value]),
+		};
+	}
+
+	return {
+		metadata,
+		contentMode: 'none',
+		truncated: wasByteTruncated,
+	};
 }
 
 function buildCacheKey(input: {
@@ -241,19 +404,19 @@ async function logExecution(config: LogConfig, event: LogEvent): Promise<void> {
 
 export class AIOrchestrator implements INodeType {
 	description: INodeTypeDescription = {
-		displayName: 'AI Orchestrator',
-		name: 'aiOrchestrator',
+		displayName: 'Unified AI',
+		name: 'unifiedAi',
 		icon: 'file:ai-orchestrator.svg',
 		group: ['transform'],
 		version: 1,
 		subtitle: '={{$parameter["mode"] + ": " + $parameter["taskType"]}}',
 		description:
-			'Routing + reliability AI execution across OpenAI, Anthropic, and Gemini with schema guarantees, retries, and caching.',
+			'Multi-provider AI routing with deterministic JSON output, schema validation, cost/latency optimization, retries, and caching across OpenAI, Anthropic, and Gemini.',
 		defaults: {
-			name: 'AI Orchestrator',
+			name: 'Unified AI',
 		},
-			inputs: ['main'],
-			outputs: ['main', 'main'],
+		inputs: ['main'],
+		outputs: ['main', 'main'],
 		outputNames: ['main', 'error'],
 		credentials: [
 			{
@@ -299,16 +462,21 @@ export class AIOrchestrator implements INodeType {
 				],
 			},
 			{
-				displayName: 'Provider Preference',
-				name: 'providerPreference',
-				type: 'options',
-				default: 'auto',
-				options: [
-					{ name: 'Auto', value: 'auto' },
-					{ name: 'OpenAI', value: 'openai' },
-					{ name: 'Anthropic', value: 'anthropic' },
-					{ name: 'Gemini', value: 'gemini' },
-				],
+				displayName: 'Allowed Models',
+				name: 'allowedModels',
+				type: 'multiOptions',
+				default: [],
+				options: MODEL_RANGE_OPTIONS,
+				description: 'Only selected models can be used. Leave empty to allow all catalog models.',
+			},
+			{
+				displayName: 'Custom Allowed Models',
+				name: 'customAllowedModels',
+				type: 'string',
+				default: '',
+				placeholder: 'openai:gpt-5-mini\\ngemini:gemini-2.5-flash',
+				description:
+					'Optional comma/newline list of model IDs. Use provider:model or plain model name (provider auto-detected).',
 			},
 			{
 				displayName: 'Instructions',
@@ -326,6 +494,22 @@ export class AIOrchestrator implements INodeType {
 				},
 			},
 			{
+				displayName: 'Input Source',
+				name: 'inputSource',
+				type: 'options',
+				default: 'json',
+				options: [
+					{ name: 'JSON', value: 'json' },
+					{ name: 'Binary', value: 'binary' },
+					{ name: 'JSON + Binary', value: 'jsonAndBinary' },
+				],
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+					},
+				},
+			},
+			{
 				displayName: 'Context (JSON)',
 				name: 'context',
 				type: 'json',
@@ -333,6 +517,7 @@ export class AIOrchestrator implements INodeType {
 				displayOptions: {
 					show: {
 						mode: ['task'],
+						inputSource: ['json', 'jsonAndBinary'],
 					},
 				},
 			},
@@ -344,6 +529,87 @@ export class AIOrchestrator implements INodeType {
 				displayOptions: {
 					show: {
 						mode: ['task'],
+						inputSource: ['json', 'jsonAndBinary'],
+					},
+				},
+			},
+			{
+				displayName: 'Binary Property',
+				name: 'binaryProperty',
+				type: 'string',
+				default: 'data',
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+						inputSource: ['binary', 'jsonAndBinary'],
+					},
+				},
+			},
+			{
+				displayName: 'Binary Parse Strategy',
+				name: 'binaryParseStrategy',
+				type: 'options',
+				default: 'auto',
+				options: [
+					{ name: 'Auto (Text if possible, else Base64)', value: 'auto' },
+					{ name: 'Force Text (UTF-8 decode)', value: 'text' },
+					{ name: 'Force Base64', value: 'base64' },
+					{ name: 'Metadata Only', value: 'metadataOnly' },
+				],
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+						inputSource: ['binary', 'jsonAndBinary'],
+					},
+				},
+			},
+			{
+				displayName: 'Max Binary Size (KB)',
+				name: 'maxBinaryKb',
+				type: 'number',
+				default: DEFAULT_BINARY_MAX_KB,
+				typeOptions: {
+					minValue: 1,
+					maxValue: 10240,
+				},
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+						inputSource: ['binary', 'jsonAndBinary'],
+					},
+				},
+			},
+			{
+				displayName: 'Max Binary Text Chars',
+				name: 'maxBinaryTextChars',
+				type: 'number',
+				default: DEFAULT_BINARY_TEXT_CHARS,
+				typeOptions: {
+					minValue: 256,
+					maxValue: 200000,
+				},
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+						inputSource: ['binary', 'jsonAndBinary'],
+						binaryParseStrategy: ['auto', 'text'],
+					},
+				},
+			},
+			{
+				displayName: 'Max Binary Base64 Chars',
+				name: 'maxBinaryBase64Chars',
+				type: 'number',
+				default: DEFAULT_BINARY_BASE64_CHARS,
+				typeOptions: {
+					minValue: 256,
+					maxValue: 200000,
+				},
+				displayOptions: {
+					show: {
+						mode: ['task', 'chat'],
+						inputSource: ['binary', 'jsonAndBinary'],
+						binaryParseStrategy: ['auto', 'base64'],
 					},
 				},
 			},
@@ -412,285 +678,352 @@ export class AIOrchestrator implements INodeType {
 				description: 'Optional list of prior messages: [{"role":"user|assistant","content":"..."}]',
 			},
 			{
-				displayName: 'Temperature',
-				name: 'temperature',
-				type: 'number',
-				default: 0,
-				typeOptions: {
-					minValue: 0,
-					maxValue: 2,
-					numberPrecision: 2,
-				},
-			},
-			{
-				displayName: 'Top P',
-				name: 'topP',
-				type: 'number',
-				default: 1,
-				typeOptions: {
-					minValue: 0,
-					maxValue: 1,
-					numberPrecision: 2,
-				},
-			},
-			{
-				displayName: 'Max Output Tokens',
-				name: 'maxOutputTokens',
-				type: 'number',
-				default: 1024,
-				typeOptions: {
-					minValue: 64,
-					maxValue: 8192,
-				},
-			},
-			{
-				displayName: 'Max Retries',
-				name: 'maxRetries',
-				type: 'number',
-				default: 2,
-				typeOptions: {
-					minValue: 0,
-					maxValue: 5,
-				},
-			},
-			{
-				displayName: 'Fallback Model Tier',
-				name: 'fallbackModelTier',
-				type: 'options',
-				default: 'stronger',
+				displayName: 'Model Options',
+				name: 'modelOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
 				options: [
-					{ name: 'Stronger', value: 'stronger' },
-					{ name: 'Strongest', value: 'strongest' },
+					{
+						displayName: 'Provider Preference',
+						name: 'providerPreference',
+						type: 'options',
+						default: 'auto',
+						options: [
+							{ name: 'Auto', value: 'auto' },
+							{ name: 'OpenAI', value: 'openai' },
+							{ name: 'Anthropic', value: 'anthropic' },
+							{ name: 'Gemini', value: 'gemini' },
+						],
+					},
+					{
+						displayName: 'Temperature',
+						name: 'temperature',
+						type: 'number',
+						default: 0,
+						typeOptions: {
+							minValue: 0,
+							maxValue: 2,
+							numberPrecision: 2,
+						},
+					},
+					{
+						displayName: 'Top P',
+						name: 'topP',
+						type: 'number',
+						default: 1,
+						typeOptions: {
+							minValue: 0,
+							maxValue: 1,
+							numberPrecision: 2,
+						},
+					},
+					{
+						displayName: 'Max Output Tokens',
+						name: 'maxOutputTokens',
+						type: 'number',
+						default: 1024,
+						typeOptions: {
+							minValue: 64,
+							maxValue: 8192,
+						},
+					},
+					{
+						displayName: 'Minimum Quality Tier',
+						name: 'minQualityTier',
+						type: 'options',
+						default: 'low',
+						options: [
+							{ name: 'Low', value: 'low' },
+							{ name: 'Medium', value: 'medium' },
+							{ name: 'High', value: 'high' },
+						],
+					},
+					{
+						displayName: 'Budget USD Max',
+						name: 'budgetUsdMax',
+						type: 'number',
+						default: 0,
+						description: '0 disables budget cap',
+						typeOptions: {
+							minValue: 0,
+							numberPrecision: 6,
+						},
+					},
+					{
+						displayName: 'Latency Max (ms)',
+						name: 'latencyMsMax',
+						type: 'number',
+						default: 0,
+						description: '0 disables latency cap',
+						typeOptions: {
+							minValue: 0,
+						},
+					},
 				],
 			},
 			{
-				displayName: 'Minimum Quality Tier',
-				name: 'minQualityTier',
-				type: 'options',
-				default: 'low',
+				displayName: 'Reliability Options',
+				name: 'reliabilityOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						mode: ['task'],
+					},
+				},
 				options: [
-					{ name: 'Low', value: 'low' },
-					{ name: 'Medium', value: 'medium' },
-					{ name: 'High', value: 'high' },
+					{
+						displayName: 'Max Retries',
+						name: 'maxRetries',
+						type: 'number',
+						default: 2,
+						typeOptions: {
+							minValue: 0,
+							maxValue: 5,
+						},
+					},
+					{
+						displayName: 'Fallback Model Tier',
+						name: 'fallbackModelTier',
+						type: 'options',
+						default: 'stronger',
+						options: [
+							{ name: 'Stronger', value: 'stronger' },
+							{ name: 'Strongest', value: 'strongest' },
+						],
+					},
 				],
 			},
 			{
-				displayName: 'Budget USD Max',
-				name: 'budgetUsdMax',
-				type: 'number',
-				default: 0,
-				description: '0 disables budget cap',
-				typeOptions: {
-					minValue: 0,
-					numberPrecision: 6,
+				displayName: 'Cache Options',
+				name: 'cacheOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				displayOptions: {
+					show: {
+						mode: ['task'],
+					},
 				},
-			},
-			{
-				displayName: 'Latency Max (ms)',
-				name: 'latencyMsMax',
-				type: 'number',
-				default: 0,
-				description: '0 disables latency cap',
-				typeOptions: {
-					minValue: 0,
-				},
-			},
-			{
-				displayName: 'Enable Cache',
-				name: 'cacheEnabled',
-				type: 'boolean',
-				default: true,
-			},
-			{
-				displayName: 'Cache Backend',
-				name: 'cacheBackend',
-				type: 'options',
-				default: 'memory',
 				options: [
-					{ name: 'Memory', value: 'memory' },
-					{ name: 'Redis', value: 'redis' },
-					{ name: 'Postgres', value: 'postgres' },
-					{ name: 'SQLite', value: 'sqlite' },
-				],
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
+					{
+						displayName: 'Enable Cache',
+						name: 'enabled',
+						type: 'boolean',
+						default: true,
 					},
-				},
-			},
-			{
-				displayName: 'Cache TTL (seconds)',
-				name: 'cacheTtlSec',
-				type: 'number',
-				default: 3600,
-				typeOptions: {
-					minValue: 1,
-				},
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
+					{
+						displayName: 'Do Not Cache PII',
+						name: 'denyPii',
+						type: 'boolean',
+						default: true,
+						displayOptions: {
+							show: {
+								enabled: [true],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'Cache Max Entries',
-				name: 'cacheMaxEntries',
-				type: 'number',
-				default: 1000,
-				typeOptions: {
-					minValue: 10,
-				},
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
+					{
+						displayName: 'Cache Backend',
+						name: 'backend',
+						type: 'options',
+						default: 'memory',
+						displayOptions: {
+							show: {
+								enabled: [true],
+							},
+						},
+						options: [
+							{ name: 'Memory', value: 'memory' },
+							{ name: 'Redis', value: 'redis' },
+							{ name: 'Postgres', value: 'postgres' },
+							{ name: 'SQLite', value: 'sqlite' },
+						],
 					},
-				},
-			},
-			{
-				displayName: 'Do Not Cache PII',
-				name: 'cacheDenyPii',
-				type: 'boolean',
-				default: true,
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
+					{
+						displayName: 'Cache TTL (seconds)',
+						name: 'ttlSec',
+						type: 'number',
+						default: 3600,
+						typeOptions: {
+							minValue: 1,
+						},
+						displayOptions: {
+							show: {
+								enabled: [true],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'Redis URL',
-				name: 'cacheRedisUrl',
-				type: 'string',
-				default: '',
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
-						cacheBackend: ['redis'],
+					{
+						displayName: 'Cache Max Entries',
+						name: 'maxEntries',
+						type: 'number',
+						default: 1000,
+						typeOptions: {
+							minValue: 10,
+						},
+						displayOptions: {
+							show: {
+								enabled: [true],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'Postgres DSN',
-				name: 'cachePostgresDsn',
-				type: 'string',
-				default: '',
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
-						cacheBackend: ['postgres'],
+					{
+						displayName: 'Redis URL',
+						name: 'redisUrl',
+						type: 'string',
+						default: '',
+						displayOptions: {
+							show: {
+								enabled: [true],
+								backend: ['redis'],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'Postgres Cache Table',
-				name: 'cachePostgresTable',
-				type: 'string',
-				default: 'ai_orchestrator_cache',
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
-						cacheBackend: ['postgres'],
+					{
+						displayName: 'Postgres DSN',
+						name: 'postgresDsn',
+						type: 'string',
+						default: '',
+						displayOptions: {
+							show: {
+								enabled: [true],
+								backend: ['postgres'],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'SQLite Path',
-				name: 'cacheSqlitePath',
-				type: 'string',
-				default: '/tmp/ai-orchestrator-cache.sqlite',
-				displayOptions: {
-					show: {
-						cacheEnabled: [true],
-						cacheBackend: ['sqlite'],
+					{
+						displayName: 'Postgres Cache Table',
+						name: 'postgresTable',
+						type: 'string',
+						default: 'ai_orchestrator_cache',
+						displayOptions: {
+							show: {
+								enabled: [true],
+								backend: ['postgres'],
+							},
+						},
 					},
-				},
-			},
-			{
-				displayName: 'Log Sink',
-				name: 'logSink',
-				type: 'options',
-				default: 'stdout',
-				options: [
-					{ name: 'None', value: 'none' },
-					{ name: 'Stdout', value: 'stdout' },
-					{ name: 'Webhook', value: 'webhook' },
-					{ name: 'PostHog', value: 'posthog' },
-					{ name: 'Postgres', value: 'postgres' },
+					{
+						displayName: 'SQLite Path',
+						name: 'sqlitePath',
+						type: 'string',
+						default: '/tmp/ai-orchestrator-cache.sqlite',
+						displayOptions: {
+							show: {
+								enabled: [true],
+								backend: ['sqlite'],
+							},
+						},
+					},
 				],
 			},
 			{
-				displayName: 'Webhook URL',
-				name: 'logWebhookUrl',
-				type: 'string',
-				default: '',
-				displayOptions: {
-					show: {
-						logSink: ['webhook'],
+				displayName: 'Logging Options',
+				name: 'loggingOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				options: [
+					{
+						displayName: 'Log Sink',
+						name: 'sink',
+						type: 'options',
+						default: 'stdout',
+						options: [
+							{ name: 'None', value: 'none' },
+							{ name: 'Stdout', value: 'stdout' },
+							{ name: 'Webhook', value: 'webhook' },
+							{ name: 'PostHog', value: 'posthog' },
+							{ name: 'Postgres', value: 'postgres' },
+						],
 					},
-				},
+					{
+						displayName: 'Webhook URL',
+						name: 'webhookUrl',
+						type: 'string',
+						default: '',
+						displayOptions: {
+							show: {
+								sink: ['webhook'],
+							},
+						},
+					},
+					{
+						displayName: 'PostHog Host',
+						name: 'posthogHost',
+						type: 'string',
+						default: 'https://us.i.posthog.com',
+						displayOptions: {
+							show: {
+								sink: ['posthog'],
+							},
+						},
+					},
+					{
+						displayName: 'PostHog API Key',
+						name: 'posthogApiKey',
+						type: 'string',
+						default: '',
+						typeOptions: { password: true },
+						displayOptions: {
+							show: {
+								sink: ['posthog'],
+							},
+						},
+					},
+					{
+						displayName: 'PostHog Distinct ID',
+						name: 'posthogDistinctId',
+						type: 'string',
+						default: '',
+						displayOptions: {
+							show: {
+								sink: ['posthog'],
+							},
+						},
+					},
+					{
+						displayName: 'Log Postgres DSN',
+						name: 'postgresDsn',
+						type: 'string',
+						default: '',
+						displayOptions: {
+							show: {
+								sink: ['postgres'],
+							},
+						},
+					},
+					{
+						displayName: 'Log Postgres Table',
+						name: 'postgresTable',
+						type: 'string',
+						default: 'ai_orchestrator_logs',
+						displayOptions: {
+							show: {
+								sink: ['postgres'],
+							},
+						},
+					},
+				],
 			},
 			{
-				displayName: 'PostHog Host',
-				name: 'posthogHost',
-				type: 'string',
-				default: 'https://us.i.posthog.com',
-				displayOptions: {
-					show: {
-						logSink: ['posthog'],
+				displayName: 'Execution Options',
+				name: 'executionOptions',
+				type: 'collection',
+				placeholder: 'Add Option',
+				default: {},
+				options: [
+					{
+						displayName: 'Trace ID',
+						name: 'traceId',
+						type: 'string',
+						default: '',
+						description: 'Optional trace ID. Leave empty to auto-generate per item.',
 					},
-				},
-			},
-			{
-				displayName: 'PostHog API Key',
-				name: 'posthogApiKey',
-				type: 'string',
-				default: '',
-				typeOptions: { password: true },
-				displayOptions: {
-					show: {
-						logSink: ['posthog'],
-					},
-				},
-			},
-			{
-				displayName: 'PostHog Distinct ID',
-				name: 'posthogDistinctId',
-				type: 'string',
-				default: '',
-				displayOptions: {
-					show: {
-						logSink: ['posthog'],
-					},
-				},
-			},
-			{
-				displayName: 'Log Postgres DSN',
-				name: 'logPostgresDsn',
-				type: 'string',
-				default: '',
-				displayOptions: {
-					show: {
-						logSink: ['postgres'],
-					},
-				},
-			},
-			{
-				displayName: 'Log Postgres Table',
-				name: 'logPostgresTable',
-				type: 'string',
-				default: 'ai_orchestrator_logs',
-				displayOptions: {
-					show: {
-						logSink: ['postgres'],
-					},
-				},
-			},
-			{
-				displayName: 'Trace ID',
-				name: 'traceId',
-				type: 'string',
-				default: '',
-				description: 'Optional trace ID. Leave empty to auto-generate per item.',
+				],
 			},
 		],
 	};
@@ -741,6 +1074,7 @@ export class AIOrchestrator implements INodeType {
 			let providerUsed: ProviderFamily | undefined;
 			let modelUsed: string | undefined;
 			let itemSucceeded = false;
+			let loggingOptions: IDataObject = {};
 			let usage: UsageNormalized = {
 				inputTokens: 0,
 				outputTokens: 0,
@@ -750,22 +1084,60 @@ export class AIOrchestrator implements INodeType {
 
 			try {
 				const mode = this.getNodeParameter('mode', itemIndex) as NodeMode;
-				traceId = buildTraceId(String(this.getNodeParameter('traceId', itemIndex, '') || ''));
+				const executionOptions = coerceJsonObject(this.getNodeParameter('executionOptions', itemIndex, {}));
+				const modelOptions = coerceJsonObject(this.getNodeParameter('modelOptions', itemIndex, {}));
+				const reliabilityOptions = coerceJsonObject(this.getNodeParameter('reliabilityOptions', itemIndex, {}));
+				const cacheOptions = coerceJsonObject(this.getNodeParameter('cacheOptions', itemIndex, {}));
+				loggingOptions = coerceJsonObject(this.getNodeParameter('loggingOptions', itemIndex, {}));
+
+				traceId = buildTraceId(String(executionOptions.traceId || ''));
 
 				const taskType = this.getNodeParameter('taskType', itemIndex) as TaskType;
 				const priority = this.getNodeParameter('priority', itemIndex) as RoutingPolicy['priority'];
-				const providerPreference = this.getNodeParameter(
-					'providerPreference',
-					itemIndex,
-				) as RoutingPolicy['providerPreference'];
-				const minQualityTier = this.getNodeParameter('minQualityTier', itemIndex) as RoutingPolicy['minQualityTier'];
-				const budgetUsdMax = Number(this.getNodeParameter('budgetUsdMax', itemIndex));
-				const latencyMsMax = Number(this.getNodeParameter('latencyMsMax', itemIndex));
-				const fallbackModelTier = this.getNodeParameter('fallbackModelTier', itemIndex) as RoutingPolicy['fallbackModelTier'];
-				const temperature = Number(this.getNodeParameter('temperature', itemIndex));
-				const topP = Number(this.getNodeParameter('topP', itemIndex));
-				const maxOutputTokens = Number(this.getNodeParameter('maxOutputTokens', itemIndex));
-				const maxRetries = Number(this.getNodeParameter('maxRetries', itemIndex));
+				const providerPreferenceRaw = String(modelOptions.providerPreference || 'auto');
+				const providerPreference: RoutingPolicy['providerPreference'] =
+					providerPreferenceRaw === 'openai' ||
+					providerPreferenceRaw === 'anthropic' ||
+					providerPreferenceRaw === 'gemini'
+						? providerPreferenceRaw
+						: 'auto';
+				const minQualityTierRaw = String(modelOptions.minQualityTier || 'low');
+				const minQualityTier: RoutingPolicy['minQualityTier'] =
+					minQualityTierRaw === 'medium' || minQualityTierRaw === 'high' ? minQualityTierRaw : 'low';
+				const rawAllowedModels = this.getNodeParameter('allowedModels', itemIndex, []);
+				const customAllowedModelsRaw = String(this.getNodeParameter('customAllowedModels', itemIndex, ''));
+				const customAllowedModelIds = customAllowedModelsRaw
+					.split(/[,\n]/)
+					.map((entry) => entry.trim())
+					.filter((entry) => entry !== '')
+					.map((entry) => {
+						if (entry.includes(':')) {
+							return entry;
+						}
+						return `${inferProviderFromModelName(entry, providerPreference)}:${entry}`;
+					});
+				const allowedModelIds = Array.from(
+					new Set(
+						(Array.isArray(rawAllowedModels)
+					? rawAllowedModels
+					: Array.isArray(modelOptions.allowedModels)
+						? modelOptions.allowedModels
+						: []
+				)
+							.map((entry) => String(entry))
+							.filter((entry) => entry.includes(':'))
+							.concat(customAllowedModelIds),
+					),
+				);
+				const budgetUsdMax = normalizeNumber(modelOptions.budgetUsdMax, 0);
+				const latencyMsMax = normalizeNumber(modelOptions.latencyMsMax, 0);
+				const fallbackModelTierRaw = String(reliabilityOptions.fallbackModelTier || 'stronger');
+				const fallbackModelTier: RoutingPolicy['fallbackModelTier'] =
+					fallbackModelTierRaw === 'strongest' ? 'strongest' : 'stronger';
+				const temperature = normalizeNumber(modelOptions.temperature, 0);
+				const topP = normalizeNumber(modelOptions.topP, 1);
+				const maxOutputTokens = Math.max(64, Math.floor(normalizeNumber(modelOptions.maxOutputTokens, 1024)));
+				const maxRetries = Math.max(0, Math.floor(normalizeNumber(reliabilityOptions.maxRetries, 2)));
 
 				const routingPolicy: RoutingPolicy = {
 					taskType,
@@ -775,11 +1147,53 @@ export class AIOrchestrator implements INodeType {
 					minQualityTier,
 					budgetUsdMax: budgetUsdMax > 0 ? budgetUsdMax : undefined,
 					latencyMsMax: latencyMsMax > 0 ? latencyMsMax : undefined,
+					allowedModelIds: allowedModelIds.length > 0 ? allowedModelIds : undefined,
 				};
 
 				if (mode === 'chat') {
 						const systemPrompt = String(this.getNodeParameter('chatSystemPrompt', itemIndex));
 						const chatMessage = String(this.getNodeParameter('chatMessage', itemIndex));
+						const inputSource = this.getNodeParameter('inputSource', itemIndex, 'json') as TaskInputSource;
+						let preparedBinary: PreparedBinaryInput | undefined;
+						if (inputSource === 'binary' || inputSource === 'jsonAndBinary') {
+							const parseStrategy = this.getNodeParameter(
+								'binaryParseStrategy',
+								itemIndex,
+								'auto',
+							) as BinaryParseStrategy;
+							preparedBinary = await prepareBinaryInput(this, itemIndex, items[itemIndex], {
+								binaryProperty: String(this.getNodeParameter('binaryProperty', itemIndex, 'data')),
+								parseStrategy,
+								maxBinaryKb: normalizeNumber(
+									this.getNodeParameter('maxBinaryKb', itemIndex, DEFAULT_BINARY_MAX_KB),
+									DEFAULT_BINARY_MAX_KB,
+								),
+								maxBinaryTextChars: normalizeNumber(
+									this.getNodeParameter('maxBinaryTextChars', itemIndex, DEFAULT_BINARY_TEXT_CHARS),
+									DEFAULT_BINARY_TEXT_CHARS,
+								),
+								maxBinaryBase64Chars: normalizeNumber(
+									this.getNodeParameter('maxBinaryBase64Chars', itemIndex, DEFAULT_BINARY_BASE64_CHARS),
+									DEFAULT_BINARY_BASE64_CHARS,
+								),
+							});
+						}
+						const finalChatMessage = [chatMessage.trim()]
+							.concat(
+								preparedBinary
+									? [
+											`Binary Metadata:\n${JSON.stringify(preparedBinary.metadata)}`,
+											preparedBinary.content && preparedBinary.contentMode === 'text'
+												? `Binary Text Extract:\n${preparedBinary.content}`
+												: '',
+											preparedBinary.content && preparedBinary.contentMode === 'base64'
+												? `Binary Base64 Extract:\n${preparedBinary.content}`
+												: '',
+										]
+									: [],
+							)
+							.filter((part) => part !== '')
+							.join('\n\n');
 						const sessionId = String(this.getNodeParameter('chatSessionId', itemIndex, 'default'));
 						const chatHistory = this.getNodeParameter('chatHistory', itemIndex, '[]');
 						const history = (Array.isArray(chatHistory)
@@ -804,7 +1218,14 @@ export class AIOrchestrator implements INodeType {
 					const memory = sessionMemory.get(sessionId) || [];
 					const conversation = [...parsedHistory, ...memory];
 
-					const promptText = buildTaskPrompt(taskType, chatMessage, {}, {}, undefined);
+					const promptText = buildTaskPrompt(
+						taskType,
+						finalChatMessage,
+						{},
+						preparedBinary ? { binary: preparedBinary.metadata } : {},
+						undefined,
+						preparedBinary,
+					);
 					const route = selectRoute({
 						policy: routingPolicy,
 						availableProviders,
@@ -819,7 +1240,7 @@ export class AIOrchestrator implements INodeType {
 
 					const response = await adapter.generateText({
 						systemPrompt,
-						prompt: chatMessage,
+						prompt: finalChatMessage,
 						conversation,
 						model: route.chosen.model,
 						temperature,
@@ -832,12 +1253,12 @@ export class AIOrchestrator implements INodeType {
 					modelUsed = response.model;
 					usage = response.usage;
 
-						const nextMemory: ChatMessage[] = [
-							...memory,
-							{ role: 'user', content: chatMessage },
-							{ role: 'assistant', content: response.text },
-						];
-						sessionMemory.set(sessionId, nextMemory);
+							const nextMemory: ChatMessage[] = [
+								...memory,
+								{ role: 'user', content: finalChatMessage },
+								{ role: 'assistant', content: response.text },
+							];
+							sessionMemory.set(sessionId, nextMemory);
 
 					const output: IDataObject = {
 						traceId,
@@ -852,14 +1273,53 @@ export class AIOrchestrator implements INodeType {
 						retries: 0,
 						cacheHit: false,
 						conversationSize: nextMemory.length,
+						inputSource,
+						binary: preparedBinary?.metadata,
 					};
 
 						successItems.push({ json: output, pairedItem: { item: itemIndex } });
 						itemSucceeded = true;
-					} else {
+				} else {
 					const instructions = String(this.getNodeParameter('instructions', itemIndex));
-					const context = coerceJsonObject(this.getNodeParameter('context', itemIndex, '{}'));
-					const data = coerceJsonObject(this.getNodeParameter('data', itemIndex, '{}'));
+					const inputSource = this.getNodeParameter('inputSource', itemIndex, 'json') as TaskInputSource;
+					const context =
+						inputSource === 'binary'
+							? {}
+							: coerceJsonObject(this.getNodeParameter('context', itemIndex, '{}'));
+					const data =
+						inputSource === 'binary' ? {} : coerceJsonObject(this.getNodeParameter('data', itemIndex, '{}'));
+					let preparedBinary: PreparedBinaryInput | undefined;
+
+					if (inputSource === 'binary' || inputSource === 'jsonAndBinary') {
+						const parseStrategy = this.getNodeParameter(
+							'binaryParseStrategy',
+							itemIndex,
+							'auto',
+						) as BinaryParseStrategy;
+						preparedBinary = await prepareBinaryInput(this, itemIndex, items[itemIndex], {
+							binaryProperty: String(this.getNodeParameter('binaryProperty', itemIndex, 'data')),
+							parseStrategy,
+							maxBinaryKb: normalizeNumber(
+								this.getNodeParameter('maxBinaryKb', itemIndex, DEFAULT_BINARY_MAX_KB),
+								DEFAULT_BINARY_MAX_KB,
+							),
+							maxBinaryTextChars: normalizeNumber(
+								this.getNodeParameter('maxBinaryTextChars', itemIndex, DEFAULT_BINARY_TEXT_CHARS),
+								DEFAULT_BINARY_TEXT_CHARS,
+							),
+							maxBinaryBase64Chars: normalizeNumber(
+								this.getNodeParameter('maxBinaryBase64Chars', itemIndex, DEFAULT_BINARY_BASE64_CHARS),
+								DEFAULT_BINARY_BASE64_CHARS,
+							),
+						});
+					}
+
+					const effectiveData: IDataObject =
+						inputSource === 'binary'
+							? { binary: preparedBinary?.metadata || {} }
+							: inputSource === 'jsonAndBinary'
+								? { ...data, _binary: preparedBinary?.metadata || {} }
+								: data;
 					const schema = coerceJsonObject(this.getNodeParameter('outputSchema', itemIndex, '{}'));
 					const hasSchema = Object.keys(schema).length > 0;
 
@@ -867,7 +1327,14 @@ export class AIOrchestrator implements INodeType {
 						? 'You are a deterministic workflow engine. Follow instructions exactly and return only strict JSON matching schema.'
 						: 'You are a deterministic workflow engine. Follow instructions exactly and return concise output.';
 
-					const prompt = buildTaskPrompt(taskType, instructions, context, data, hasSchema ? schema : undefined);
+					const prompt = buildTaskPrompt(
+						taskType,
+						instructions,
+						context,
+						effectiveData,
+						hasSchema ? schema : undefined,
+						preparedBinary,
+					);
 					const route = selectRoute({
 						policy: routingPolicy,
 						availableProviders,
@@ -881,23 +1348,21 @@ export class AIOrchestrator implements INodeType {
 					}
 					const fallbackAdapter = route.fallback ? providerMap.get(route.fallback.provider) : undefined;
 
-					const cacheEnabled = Boolean(this.getNodeParameter('cacheEnabled', itemIndex));
-					const cacheDenyPii = Boolean(this.getNodeParameter('cacheDenyPii', itemIndex));
-					const cacheBackend = this.getNodeParameter('cacheBackend', itemIndex, 'memory') as
-						| 'memory'
-						| 'redis'
-						| 'postgres'
-						| 'sqlite';
-					const cacheTtlSec = Number(this.getNodeParameter('cacheTtlSec', itemIndex, 3600));
-					const cacheMaxEntries = Number(this.getNodeParameter('cacheMaxEntries', itemIndex, 1000));
-					const cacheRedisUrl = String(this.getNodeParameter('cacheRedisUrl', itemIndex, ''));
-					const cachePostgresDsn = String(this.getNodeParameter('cachePostgresDsn', itemIndex, ''));
-					const cachePostgresTable = String(
-						this.getNodeParameter('cachePostgresTable', itemIndex, 'ai_orchestrator_cache'),
-					);
-					const cacheSqlitePath = String(
-						this.getNodeParameter('cacheSqlitePath', itemIndex, '/tmp/ai-orchestrator-cache.sqlite'),
-					);
+					const cacheEnabled = cacheOptions.enabled === undefined ? true : Boolean(cacheOptions.enabled);
+					const cacheDenyPii = cacheOptions.denyPii === undefined ? true : Boolean(cacheOptions.denyPii);
+					const cacheBackendRaw = String(cacheOptions.backend || 'memory');
+					const cacheBackend: 'memory' | 'redis' | 'postgres' | 'sqlite' =
+						cacheBackendRaw === 'redis' ||
+						cacheBackendRaw === 'postgres' ||
+						cacheBackendRaw === 'sqlite'
+							? cacheBackendRaw
+							: 'memory';
+					const cacheTtlSec = Math.max(1, Math.floor(normalizeNumber(cacheOptions.ttlSec, 3600)));
+					const cacheMaxEntries = Math.max(10, Math.floor(normalizeNumber(cacheOptions.maxEntries, 1000)));
+					const cacheRedisUrl = String(cacheOptions.redisUrl || '');
+					const cachePostgresDsn = String(cacheOptions.postgresDsn || '');
+					const cachePostgresTable = String(cacheOptions.postgresTable || 'ai_orchestrator_cache');
+					const cacheSqlitePath = String(cacheOptions.sqlitePath || '/tmp/ai-orchestrator-cache.sqlite');
 
 					const cacheKey = buildCacheKey({
 						providerFamily: providerPreference === 'auto' ? 'any' : providerPreference,
@@ -905,13 +1370,26 @@ export class AIOrchestrator implements INodeType {
 						instructions,
 						context,
 						schema: hasSchema ? schema : undefined,
-						data,
+						data: effectiveData,
 						temperature,
 						topP,
-						toolConfig: {},
+						toolConfig: {
+							inputSource,
+							binaryDigest: preparedBinary?.contentDigest || '',
+							allowedModels: allowedModelIds,
+						},
 					});
 
-					const cacheInputPayload = JSON.stringify({ taskType, instructions, context, data, schema, temperature, topP });
+					const cacheInputPayload = JSON.stringify({
+						taskType,
+						instructions,
+						context,
+						data: effectiveData,
+						schema,
+						temperature,
+						topP,
+						binaryContent: preparedBinary?.content || '',
+					});
 					const canCache = cacheEnabled && !(cacheDenyPii && isLikelyPii(cacheInputPayload));
 
 					if (canCache) {
@@ -978,7 +1456,15 @@ export class AIOrchestrator implements INodeType {
 								json: {
 									traceId,
 									status: 'dead-letter',
-									input: { taskType, instructions, context, data, outputSchema: schema },
+									input: {
+										taskType,
+										instructions,
+										inputSource,
+										context,
+										data: effectiveData,
+										binary: preparedBinary?.metadata,
+										outputSchema: schema,
+									},
 									errors: [...retryReasons, ...schemaErrors],
 									raw: loopResult.lastRaw || {},
 									modelChosen: {
@@ -999,6 +1485,8 @@ export class AIOrchestrator implements INodeType {
 								result: loopResult.parsed,
 								raw: loopResult.lastRaw || {},
 								usage,
+								inputSource,
+								binary: preparedBinary?.metadata,
 								modelChosen: {
 									provider: providerUsed,
 									model: modelUsed,
@@ -1043,6 +1531,8 @@ export class AIOrchestrator implements INodeType {
 							result: response.text,
 							raw: response.raw,
 							usage,
+							inputSource,
+							binary: preparedBinary?.metadata,
 							modelChosen: {
 								provider: response.provider,
 								model: response.model,
@@ -1083,7 +1573,14 @@ export class AIOrchestrator implements INodeType {
 					pairedItem: { item: itemIndex },
 				});
 			} finally {
-				const logSink = this.getNodeParameter('logSink', itemIndex, 'stdout') as LogConfig['sink'];
+				const logSinkRaw = String(loggingOptions.sink || 'stdout');
+				const logSink: LogConfig['sink'] =
+					logSinkRaw === 'none' ||
+					logSinkRaw === 'webhook' ||
+					logSinkRaw === 'posthog' ||
+					logSinkRaw === 'postgres'
+						? logSinkRaw
+						: 'stdout';
 				const logEvent: LogEvent = {
 					traceId: traceId || buildTraceId(),
 					workflowId,
@@ -1105,12 +1602,12 @@ export class AIOrchestrator implements INodeType {
 				await logExecution(
 					{
 						sink: logSink,
-						webhookUrl: String(this.getNodeParameter('logWebhookUrl', itemIndex, '')) || undefined,
-						posthogApiKey: String(this.getNodeParameter('posthogApiKey', itemIndex, '')) || undefined,
-						posthogHost: String(this.getNodeParameter('posthogHost', itemIndex, 'https://us.i.posthog.com')),
-						posthogDistinctId: String(this.getNodeParameter('posthogDistinctId', itemIndex, '')) || undefined,
-						postgresDsn: String(this.getNodeParameter('logPostgresDsn', itemIndex, '')) || undefined,
-						postgresTable: String(this.getNodeParameter('logPostgresTable', itemIndex, 'ai_orchestrator_logs')),
+						webhookUrl: String(loggingOptions.webhookUrl || '') || undefined,
+						posthogApiKey: String(loggingOptions.posthogApiKey || '') || undefined,
+						posthogHost: String(loggingOptions.posthogHost || 'https://us.i.posthog.com'),
+						posthogDistinctId: String(loggingOptions.posthogDistinctId || '') || undefined,
+						postgresDsn: String(loggingOptions.postgresDsn || '') || undefined,
+						postgresTable: String(loggingOptions.postgresTable || 'ai_orchestrator_logs'),
 					},
 					logEvent,
 				);

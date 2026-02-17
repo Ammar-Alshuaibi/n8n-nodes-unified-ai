@@ -2,8 +2,8 @@ import type { ICredentialType, INodeProperties } from 'n8n-workflow';
 
 export class AiOrchestratorApi implements ICredentialType {
 	name = 'aiOrchestratorApi';
-	displayName = 'AI Orchestrator API';
-	documentationUrl = 'https://github.com/your-org/n8n-nodes-ai-orchestrator';
+	displayName = 'Unified AI API';
+		documentationUrl = 'https://github.com/Ammar-Alshuaibi/n8n-nodes-unified-ai';
 	properties: INodeProperties[] = [
 		{
 			displayName: 'OpenAI API Key',

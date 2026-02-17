@@ -1,6 +1,6 @@
-# n8n-nodes-ai-orchestrator
+# n8n-nodes-unified-ai
 
-Deterministic multi-provider AI node for n8n with routing, schema guarantees, retries/fallback, caching, and structured metrics.
+Unified multi-provider AI node for n8n with deterministic routing, schema validation, retries, fallback, caching, and structured metrics across OpenAI, Anthropic, and Gemini.
 
 ## V1 scope
 
@@ -40,7 +40,7 @@ npm install
 npm run build
 ```
 
-Pack/publish as a normal n8n community node package (`n8n-nodes-ai-orchestrator`).
+Pack/publish as a normal n8n community node package (`n8n-nodes-unified-ai`).
 
 ## Credentials
 
@@ -63,9 +63,20 @@ Inputs:
 
 - `taskType`
 - `instructions`
-- `context` (JSON)
-- `data` (JSON)
+- `inputSource`: `json` | `binary` | `jsonAndBinary`
+- `context` (JSON, when using JSON input)
+- `data` (JSON, when using JSON input)
+- `binaryProperty` + parse controls (when using binary input)
 - `outputSchema` (optional JSON Schema)
+
+Binary parse controls:
+
+- `binaryParseStrategy`: `auto` | `text` | `base64` | `metadataOnly`
+- `maxBinaryKb`
+- `maxBinaryTextChars`
+- `maxBinaryBase64Chars`
+
+The node adds binary metadata into the prompt and can include extracted text/base64 (truncated by your limits).
 
 Output JSON includes:
 
@@ -76,6 +87,23 @@ Output JSON includes:
 - `retries`
 - `cacheHit`
 - `traceId`
+- `inputSource`
+- `binary` (metadata when binary input is used)
+
+## Parameter layout
+
+Top-level fields are now minimal for common usage. Advanced controls are grouped into:
+
+- `Model Options`
+- `Reliability Options`
+- `Cache Options`
+- `Logging Options`
+- `Execution Options`
+
+`Model Options` now includes `Allowed Models` (multi-select) so you can restrict routing to a specific model range and avoid unavailable models in your environment.
+You can also use `Custom Allowed Models` (comma/newline separated) to use newly released models immediately.
+- Supports `provider:model` (recommended), e.g. `gemini:gemini-2.5-flash`
+- Supports plain names, e.g. `gpt-5.2` (provider is auto-inferred)
 
 ## Notes
 

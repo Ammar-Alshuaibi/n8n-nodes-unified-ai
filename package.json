@@ -1,24 +1,27 @@
 {
-  "name": "n8n-nodes-ai-orchestrator",
-  "version": "0.1.0",
-  "description": "n8n community node for deterministic multi-provider AI routing and reliability",
+  "name": "n8n-nodes-unified-ai",
+  "version": "0.1.7",
+  "description": "n8n community node for unified multi-provider AI execution with deterministic routing, schema validation, and cost optimization",
   "author": "Ammar Alshuaibi",
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Ammar-Alshuaibi/n8n-nodes-ai-orchestrator.git"
+    "url": "git+https://github.com/Ammar-Alshuaibi/n8n-nodes-unified-ai.git"
   },
-  "homepage": "https://github.com/Ammar-Alshuaibi/n8n-nodes-ai-orchestrator#readme",
+  "homepage": "https://github.com/Ammar-Alshuaibi/n8n-nodes-unified-ai#readme",
   "bugs": {
-    "url": "https://github.com/Ammar-Alshuaibi/n8n-nodes-ai-orchestrator/issues"
+    "url": "https://github.com/Ammar-Alshuaibi/n8n-nodes-unified-ai/issues"
   },
   "keywords": [
     "n8n-community-node-package",
     "n8n",
     "ai",
+    "unified-ai",
     "openai",
     "anthropic",
-    "gemini"
+    "gemini",
+    "routing",
+    "schema-validation"
   ],
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
